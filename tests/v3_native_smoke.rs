@@ -13,6 +13,10 @@ use paraloom_prover_wasm::{prove_transact, v3_note_commitment, v3_note_pubkey};
 
 const KEYS_DIR: &str = "../paraloom-core/keys";
 
+/// All-zero asset id — native SOL. SPL assets go through `mint_to_asset`.
+const NATIVE_SOL_ASSET_HEX: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 fn fr_to_le(f: &Fr) -> [u8; 32] {
     let mut out = [0u8; 32];
     let le = f.into_bigint().to_bytes_le();
@@ -111,6 +115,7 @@ fn prove_transact_roundtrips_against_the_persistent_keys() {
         &hx(&fr_to_le(&root)),
         -500,
         &hx(&recipient),
+        NATIVE_SOL_ASSET_HEX,
         &inputs,
         &outputs,
     )
@@ -246,6 +251,7 @@ fn v3_merkle_path_output_proves_membership() {
         &root_hex,
         -500,
         &hx(&[3u8; 32]),
+        NATIVE_SOL_ASSET_HEX,
         &inputs,
         &outputs,
     );

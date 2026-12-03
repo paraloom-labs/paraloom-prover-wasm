@@ -69,6 +69,21 @@ time, and a stale committed copy would be worse than none.
 The build expects `paraloom-core` checked out as a sibling directory, since the
 circuit sources are included by relative path.
 
+**Pinned core revision.** The crate builds against paraloom-core **v0.6.0**
+(commit `6171933f396ecbd0936618385062527dd81bb40a`), recorded in
+[`core-pin.txt`](core-pin.txt). Older cores lack the proof-suite tag API and
+`circom_reduction.rs` this crate includes; newer cores may move the circuit
+out from under the ceremony key. Check out the pin before building:
+
+```bash
+git -C ../paraloom-core fetch --tags
+git -C ../paraloom-core checkout v0.6.0   # == core-pin.txt
+```
+
+CI enforces the pin: `.github/workflows/pinned-core.yml` checks out core at
+`core-pin.txt` as a sibling and runs `cargo test` on every push and PR, so a
+core revision the crate cannot build against fails before release.
+
 ```bash
 cargo test                 # native tests, including a full transact round-trip
 cargo test -- --ignored    # the slower proving smoke tests

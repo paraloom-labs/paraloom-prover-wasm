@@ -1,0 +1,31 @@
+name: pinned-core
+
+# The crate includes paraloom-core sources by relative path (see
+# src/privacy/mod.rs), so it only builds against a compatible core revision.
+# core-pin.txt names that revision; this job checks out paraloom-core at the
+# pin as a sibling directory — the same layout a local build uses — and runs
+# the test suite. If core drifts away from the pin, this fails before a
+# release artifact is built against the wrong circuits.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cargo-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out paraloom-core at the pinned revision
+        run: |
+          SHA="$(tr -d '[:space:]' < core-pin.txt)"
+          git clone --quiet https://github.com/paraloom-labs/paraloom-core ../paraloom-core
+          git -C ../paraloom-core checkout --quiet "$SHA"
+          git -C ../paraloom-core rev-parse HEAD
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo test against pinned core
+        run: cargo test

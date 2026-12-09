@@ -111,6 +111,8 @@ fn prove_transact_roundtrips_against_the_persistent_keys() {
         &hx(&fr_to_le(&root)),
         -500,
         &hx(&recipient),
+        // native SOL: the all-zero asset id
+        &hx(&[0u8; 32]),
         &inputs,
         &outputs,
     )
@@ -246,6 +248,8 @@ fn v3_merkle_path_output_proves_membership() {
         &root_hex,
         -500,
         &hx(&[3u8; 32]),
+        // native SOL: the all-zero asset id
+        &hx(&[0u8; 32]),
         &inputs,
         &outputs,
     );
@@ -254,4 +258,311 @@ fn v3_merkle_path_output_proves_membership() {
         "a v3_merkle_path path must prove membership: {:?}",
         res.err()
     );
+}
+
+/// A shielded SPL note's asset id (`mint_to_asset(mint)`) is a public input of
+/// the v3 circuit, and the smoke test above pins one path — native. This keeps
+/// the SPL path honest: the wallet's `asset_id_hex` argument must reach the
+/// proof (the commitment it emits must be the asset-bound one, and the proof
+/// must still verify against the same persistent VK).
+#[test]
+fn prove_transact_carries_a_shielded_spl_asset_id() {
+    let pk_bytes = match std::fs::read(format!("{KEYS_DIR}/transact_v3_proving.key")) {
+        Ok(b) => b,
+        Err(_) => {
+            eprintln!("persistent keys not present; skipping");
+            return;
+        }
+    };
+    let vk_bytes =
+        std::fs::read(format!("{KEYS_DIR}/transact_v3_verifying.key")).expect("verifying key");
+
+    use paraloom_prover_wasm::mint_to_asset;
+    use paraloom_prover_wasm::privacy::poseidon_circom::{v3_commit, v3_merkle_pair, v3_pubkey};
+
+    // An SPL mint (arbitrary on-curve point, e.g. USDC's mainnet mint), mapped
+    // to the shielded asset exactly as the on-chain `mint_to_asset` does.
+    let mut mint = [0u8; 32];
+    mint[0] = 6; // keep it obviously not a field-sized small integer
+    mint[31] = 0x2a;
+    let asset_hex = mint_to_asset(&hx(&mint)).expect("mint_to_asset");
+
+    let mut zeros = vec![Fr::from(0u64)];
+    for k in 0..32 {
+        zeros.push(v3_merkle_pair(zeros[k], zeros[k]));
+    }
+
+    let asset_fr = Fr::from_le_bytes_mod_order(&hex::decode(&asset_hex).unwrap()[..]);
+    let sk0 = Fr::from(51u64);
+    let bl0 = Fr::from(5u64);
+    let c0 = v3_commit(Fr::from(1000u64), v3_pubkey(sk0), bl0, asset_fr);
+    let mut root = c0;
+    for z in zeros.iter().take(32) {
+        root = v3_merkle_pair(root, *z);
+    }
+
+    let path_hex: Vec<String> = zeros[..32].iter().map(|z| hx(&fr_to_le(z))).collect();
+    let path_json = serde_json::to_string(&path_hex).unwrap();
+
+    let inputs = format!(
+        r#"[
+          {{"amount":1000,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path_json}}},
+          {{"amount":0,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path_json}}}
+        ]"#,
+        hx(&fr_to_le(&Fr::from(51u64))),
+        hx(&fr_to_le(&Fr::from(5u64))),
+        hx(&fr_to_le(&Fr::from(52u64))),
+        hx(&fr_to_le(&Fr::from(6u64))),
+    );
+    let opk0 = v3_note_pubkey(&hx(&fr_to_le(&Fr::from(61u64)))).unwrap();
+    let opk1 = v3_note_pubkey(&hx(&fr_to_le(&Fr::from(62u64)))).unwrap();
+    let outputs = format!(
+        r#"[
+          {{"amount":400,"pubkey_hex":"{opk0}","blinding_hex":"{}"}},
+          {{"amount":100,"pubkey_hex":"{opk1}","blinding_hex":"{}"}}
+        ]"#,
+        hx(&fr_to_le(&Fr::from(1u64))),
+        hx(&fr_to_le(&Fr::from(2u64))),
+    );
+
+    let recipient = [3u8; 32];
+    let out = prove_transact(
+        &pk_bytes,
+        &hx(&fr_to_le(&root)),
+        -500,
+        &hx(&recipient),
+        &asset_hex,
+        &inputs,
+        &outputs,
+    )
+    .expect("prove_transact with an SPL asset");
+
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json out");
+    let wire = hex::decode(v["proof"].as_str().unwrap()).unwrap();
+    let (_suite, proof_bytes) =
+        paraloom_prover_wasm::privacy::proof_codec::split_tagged_proof(&wire)
+            .expect("proof carries a valid suite tag");
+
+    // The wallet-side asset commitment must equal the in-proof output
+    // commitments: the asset argument was not dropped on the way in.
+    assert_eq!(
+        paraloom_prover_wasm::v3_note_commitment_asset(400, &opk0, &hx(&fr_to_le(&Fr::from(1u64))), &asset_hex).unwrap(),
+        v["output_commitments"][0].as_str().unwrap()
+    );
+
+    let vk = ark_groth16::VerifyingKey::<Bn254>::deserialize_compressed(&vk_bytes[..]).unwrap();
+    let proof = ark_groth16::Proof::<Bn254>::deserialize_compressed(proof_bytes).unwrap();
+
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, recipient);
+    sha2::Digest::update(&mut hasher, (-500i64).to_le_bytes());
+    let ext_data_hash: [u8; 32] = sha2::Digest::finalize(hasher).into();
+
+    let fr32 = |b: &str| Fr::from_le_bytes_mod_order(&hex::decode(b).unwrap()[..]);
+    let public_inputs = vec![
+        root,
+        -Fr::from(500u64),
+        Fr::from_le_bytes_mod_order(&ext_data_hash),
+        asset_fr,
+        fr32(v["nullifiers"][0].as_str().unwrap()),
+        fr32(v["nullifiers"][1].as_str().unwrap()),
+        fr32(v["output_commitments"][0].as_str().unwrap()),
+        fr32(v["output_commitments"][1].as_str().unwrap()),
+    ];
+    let ok = ark_groth16::Groth16::<Bn254>::verify_proof(
+        &ark_groth16::prepare_verifying_key(&vk),
+        &proof,
+        &public_inputs,
+    )
+    .expect("verify");
+    assert!(ok, "SPL-asset proof must verify against the persistent VK");
+}
+
+/// The fee floor: a withdrawal below 400 lamports truncates the program's
+/// 25 bps fee to zero, so the prover refuses it up front instead of emitting a
+/// proof whose settlement disagrees with the wallet's arithmetic (#49.1).
+#[test]
+fn withdrawals_below_the_fee_floor_are_refused() {
+    use paraloom_prover_wasm::{prove_transact, prove_withdrawal_v2, MIN_WITHDRAWAL_AMOUNT};
+    assert_eq!(MIN_WITHDRAWAL_AMOUNT, 400);
+
+    // Minimal-but-valid witness material; the floor check must fire before any
+    // crypto work, so the proving key can be empty.
+    let pk = [0u8; 8];
+    let zero32 = hx(&[0u8; 32]);
+    let path = serde_json::to_string(&vec![zero32.clone(); 32]).unwrap();
+    let inputs = format!(
+        r#"[
+          {{"amount":400,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path}}},
+          {{"amount":0,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path}}}
+        ]"#,
+        hx(&fr_to_le(&Fr::from(51u64))),
+        hx(&fr_to_le(&Fr::from(5u64))),
+        hx(&fr_to_le(&Fr::from(52u64))),
+        hx(&fr_to_le(&Fr::from(6u64))),
+    );
+    let opk = paraloom_prover_wasm::v3_note_pubkey(&hx(&fr_to_le(&Fr::from(61u64)))).unwrap();
+    let outputs = format!(
+        r#"[
+          {{"amount":200,"pubkey_hex":"{opk}","blinding_hex":"{}"}},
+          {{"amount":200,"pubkey_hex":"{opk}","blinding_hex":"{}"}}
+        ]"#,
+        hx(&fr_to_le(&Fr::from(1u64))),
+        hx(&fr_to_le(&Fr::from(2u64))),
+    );
+
+    // prove_transact: -399 is dust, -400 is not. The floor message is checked
+    // via `last_js_err_message()` while the `Err` is still alive — formatting
+    // the `JsValue` in a failure message panics on native targets (that is
+    // what this helper exists for), so it must not be touched after the
+    // temporary moves out of the assert.
+    let dust = prove_transact(&pk, &zero32, -399, &zero32, &zero32, &inputs, &outputs);
+    let dust_msg = paraloom_prover_wasm::last_js_err_message();
+    assert!(
+        dust.is_err() && dust_msg.contains("fee floor"),
+        "399 lamports must be refused at the floor, got: {dust_msg}"
+    );
+    let boundary = prove_transact(&pk, &zero32, -400, &zero32, &zero32, &inputs, &outputs);
+    let boundary_msg = paraloom_prover_wasm::last_js_err_message();
+    assert!(
+        boundary.is_err() && boundary_msg.contains("bad proving key"),
+        "-400 should clear the floor and fail later, got: {boundary_msg}"
+    );
+
+    // prove_withdrawal_v2: 399 is dust, 400 is not. Same shape.
+    let dust = prove_withdrawal_v2(
+        &pk, &zero32, 399, &zero32, &zero32, &zero32, &zero32, &path,
+        &serde_json::to_string(&vec![false; 32]).unwrap(),
+    );
+    let dust_msg = paraloom_prover_wasm::last_js_err_message();
+    assert!(
+        dust.is_err() && dust_msg.contains("fee floor"),
+        "399 lamports must be refused at the floor, got: {dust_msg}"
+    );
+    let boundary = prove_withdrawal_v2(
+        &pk, &zero32, 400, &zero32, &zero32, &zero32, &zero32, &path,
+        &serde_json::to_string(&vec![false; 32]).unwrap(),
+    );
+    let boundary_msg = paraloom_prover_wasm::last_js_err_message();
+    assert!(
+        boundary.is_err() && boundary_msg.contains("bad proving key"),
+        "400 should clear the floor and fail later, got: {boundary_msg}"
+    );
+}
+
+/// The shielded SPL asset id reaches the proof end-to-end: `prove_transact`
+/// with `mint_to_asset(mint)` emits output commitments equal to the wallet-side
+/// `v3_note_commitment_asset` derivations and the proof verifies against the
+/// persistent ceremony VK with `asset_id` in public-input slot 4.
+#[test]
+fn prove_transact_carries_a_shielded_spl_asset_id() {
+    let pk_bytes = match std::fs::read(format!("{KEYS_DIR}/transact_v3_proving.key")) {
+        Ok(b) => b,
+        Err(_) => {
+            eprintln!("persistent keys not present; skipping");
+            return;
+        }
+    };
+    let vk_bytes =
+        std::fs::read(format!("{KEYS_DIR}/transact_v3_verifying.key")).expect("verifying key");
+
+    use paraloom_prover_wasm::mint_to_asset;
+    use paraloom_prover_wasm::privacy::poseidon_circom::{v3_commit, v3_merkle_pair, v3_pubkey};
+
+    // An SPL mint (arbitrary 32-byte value, e.g. USDC's mainnet mint), mapped
+    // to the shielded asset exactly as the on-chain `mint_to_asset` does.
+    let mut mint = [0u8; 32];
+    mint[0] = 6;
+    mint[31] = 0x2a;
+    let asset_hex = mint_to_asset(&hx(&mint)).expect("mint_to_asset");
+
+    let mut zeros = vec![Fr::from(0u64)];
+    for k in 0..32 {
+        zeros.push(v3_merkle_pair(zeros[k], zeros[k]));
+    }
+
+    let asset_fr = Fr::from_le_bytes_mod_order(&hex::decode(&asset_hex).unwrap()[..]);
+    let sk0 = Fr::from(51u64);
+    let bl0 = Fr::from(5u64);
+    let c0 = v3_commit(Fr::from(1000u64), v3_pubkey(sk0), bl0, asset_fr);
+    let mut root = c0;
+    for z in zeros.iter().take(32) {
+        root = v3_merkle_pair(root, *z);
+    }
+
+    let path_hex: Vec<String> = zeros[..32].iter().map(|z| hx(&fr_to_le(z))).collect();
+    let path_json = serde_json::to_string(&path_hex).unwrap();
+
+    let inputs = format!(
+        r#"[
+          {{"amount":1000,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path_json}}},
+          {{"amount":0,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path_json}}}
+        ]"#,
+        hx(&fr_to_le(&Fr::from(51u64))),
+        hx(&fr_to_le(&Fr::from(5u64))),
+        hx(&fr_to_le(&Fr::from(52u64))),
+        hx(&fr_to_le(&Fr::from(6u64))),
+    );
+    let opk0 = v3_note_pubkey(&hx(&fr_to_le(&Fr::from(61u64)))).unwrap();
+    let opk1 = v3_note_pubkey(&hx(&fr_to_le(&Fr::from(62u64)))).unwrap();
+    let outputs = format!(
+        r#"[
+          {{"amount":400,"pubkey_hex":"{opk0}","blinding_hex":"{}"}},
+          {{"amount":100,"pubkey_hex":"{opk1}","blinding_hex":"{}"}}
+        ]"#,
+        hx(&fr_to_le(&Fr::from(1u64))),
+        hx(&fr_to_le(&Fr::from(2u64))),
+    );
+
+    let recipient = [3u8; 32];
+    let out = prove_transact(
+        &pk_bytes,
+        &hx(&fr_to_le(&root)),
+        -500,
+        &hx(&recipient),
+        &asset_hex,
+        &inputs,
+        &outputs,
+    )
+    .expect("prove_transact with an SPL asset");
+
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json out");
+    let wire = hex::decode(v["proof"].as_str().unwrap()).unwrap();
+    let (_suite, proof_bytes) =
+        paraloom_prover_wasm::privacy::proof_codec::split_tagged_proof(&wire)
+            .expect("proof carries a valid suite tag");
+
+    // The wallet-side asset commitment must equal the in-proof output
+    // commitments: the asset argument was not dropped on the way in.
+    assert_eq!(
+        paraloom_prover_wasm::v3_note_commitment_asset(400, &opk0, &hx(&fr_to_le(&Fr::from(1u64))), &asset_hex).unwrap(),
+        v["output_commitments"][0].as_str().unwrap()
+    );
+
+    let vk = ark_groth16::VerifyingKey::<Bn254>::deserialize_compressed(&vk_bytes[..]).unwrap();
+    let proof = ark_groth16::Proof::<Bn254>::deserialize_compressed(proof_bytes).unwrap();
+
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, recipient);
+    sha2::Digest::update(&mut hasher, (-500i64).to_le_bytes());
+    let ext_data_hash: [u8; 32] = sha2::Digest::finalize(hasher).into();
+
+    let fr32 = |b: &str| Fr::from_le_bytes_mod_order(&hex::decode(b).unwrap()[..]);
+    let public_inputs = vec![
+        root,
+        -Fr::from(500u64),
+        Fr::from_le_bytes_mod_order(&ext_data_hash),
+        asset_fr,
+        fr32(v["nullifiers"][0].as_str().unwrap()),
+        fr32(v["nullifiers"][1].as_str().unwrap()),
+        fr32(v["output_commitments"][0].as_str().unwrap()),
+        fr32(v["output_commitments"][1].as_str().unwrap()),
+    ];
+    let ok = ark_groth16::Groth16::<Bn254>::verify_proof(
+        &ark_groth16::prepare_verifying_key(&vk),
+        &proof,
+        &public_inputs,
+    )
+    .expect("verify");
+    assert!(ok, "SPL-asset proof must verify against the persistent VK");
 }

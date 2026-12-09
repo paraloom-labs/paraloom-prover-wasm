@@ -21,6 +21,48 @@ use wasm_bindgen::prelude::*;
 use serde::Deserialize;
 
 use privacy::circuits::{Groth16ProofSystem, TransferCircuitV2, WithdrawCircuitV2};
+
+/// The program's validator settlement fee on withdrawals (`WITHDRAWAL_FEE_BPS`,
+/// programs/paraloom: `fee = gross * 25 / 10_000`). Integer division truncates
+/// toward zero, so any withdrawal below 400 lamports pays fee 0 — a dust lane
+/// around the fee the circuit and the program do not otherwise agree on. The
+/// prover refuses those amounts instead of emitting proofs that settle
+/// differently than the wallet computed.
+pub const WITHDRAWAL_FEE_BPS: u64 = 25;
+/// Smallest withdrawal whose fee is not truncated to zero: `gross * 25 / 10_000 >= 1`.
+pub const MIN_WITHDRAWAL_AMOUNT: u64 = 400;
+
+/// A `JsValue::from_str` error with its message readable off native targets
+/// too (`wasm_bindgen::__rt::JsValue::as_string` is wasm-only), so the wallet's
+/// error handling is identical in browser and test, and tests can assert on the
+/// message.
+fn js_err(msg: impl Into<String>) -> JsValue {
+    let m: String = msg.into();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        // `JsValue::from_str` (and every other JS-runtime entry point) panics
+        // off wasm, so on native the message travels through
+        // `last_js_err_message()` and the JsValue is a stand-in handle.
+        LAST_ERR.with(|c| *c.borrow_mut() = m);
+        JsValue::NULL
+    }
+    #[cfg(target_family = "wasm")]
+    JsValue::from_str(&m)
+}
+
+// Native `JsValue` is an opaque cell the wasm-bindgen runtime only gives
+// meaning to on wasm32; `js_err` therefore records the message it built so
+// tests can assert on it.
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static LAST_ERR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The message of the most recent `js_err` on this thread (native targets).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn last_js_err_message() -> String {
+    LAST_ERR.with(|c| c.borrow().clone())
+}
 use privacy::poseidon::{
     poseidon_commit, poseidon_commit_spend, poseidon_nullifier_spend, poseidon_pubkey,
     poseidon_signature,
@@ -36,9 +78,9 @@ fn fr_to_le_bytes_32(fr: Fr) -> [u8; 32] {
 }
 
 fn hex32(s: &str) -> Result<[u8; 32], JsValue> {
-    let b = hex::decode(s.trim()).map_err(|e| JsValue::from_str(&format!("bad hex: {e}")))?;
+    let b = hex::decode(s.trim()).map_err(|e| js_err(&format!("bad hex: {e}")))?;
     if b.len() != 32 {
-        return Err(JsValue::from_str("expected 32-byte hex"));
+        return Err(js_err("expected 32-byte hex"));
     }
     let mut o = [0u8; 32];
     o.copy_from_slice(&b);
@@ -118,7 +160,7 @@ fn merkle_path_from(
     indices: &[bool],
 ) -> Result<Vec<([u8; 32], bool)>, JsValue> {
     if path_hex.len() != indices.len() {
-        return Err(JsValue::from_str("path and indices length mismatch"));
+        return Err(js_err("path and indices length mismatch"));
     }
     let mut path = Vec::with_capacity(path_hex.len());
     for (h, dir) in path_hex.iter().zip(indices) {
@@ -173,6 +215,11 @@ pub fn prove_withdrawal_v2(
     path_hex_json: &str,
     indices_json: &str,
 ) -> Result<String, JsValue> {
+    if amount < MIN_WITHDRAWAL_AMOUNT {
+        return Err(js_err(
+            "withdrawal below the fee floor: the program's 25 bps fee truncates to 0",
+        ));
+    }
     let root = hex32(root_hex)?;
     let blinding = hex32(blinding_hex)?;
     let privkey = hex32(privkey_hex)?;
@@ -180,9 +227,9 @@ pub fn prove_withdrawal_v2(
     let dest_recipient = hex32(dest_recipient_hex)?;
 
     let path_hex: Vec<String> = serde_json::from_str(path_hex_json)
-        .map_err(|e| JsValue::from_str(&format!("bad path json: {e}")))?;
+        .map_err(|e| js_err(&format!("bad path json: {e}")))?;
     let indices: Vec<bool> = serde_json::from_str(indices_json)
-        .map_err(|e| JsValue::from_str(&format!("bad indices json: {e}")))?;
+        .map_err(|e| js_err(&format!("bad indices json: {e}")))?;
     let merkle_path = merkle_path_from(&path_hex, &indices)?;
 
     let leaf_index = leaf_index_from(&indices);
@@ -218,15 +265,15 @@ pub fn prove_withdrawal_v2(
     };
 
     let pk = ProvingKey::<Bn254>::deserialize_compressed(proving_key)
-        .map_err(|e| JsValue::from_str(&format!("bad proving key: {e}")))?;
+        .map_err(|e| js_err(&format!("bad proving key: {e}")))?;
     let proof =
         Groth16ProofSystem::prove::<WithdrawCircuitV2, _>(&pk, circuit, &mut rng_from_entropy())
-            .map_err(|e| JsValue::from_str(&format!("prove failed: {e}")))?;
+            .map_err(|e| js_err(&format!("prove failed: {e}")))?;
 
     let mut proof_bytes = Vec::new();
     proof
         .serialize_compressed(&mut proof_bytes)
-        .map_err(|e| JsValue::from_str(&format!("serialize failed: {e}")))?;
+        .map_err(|e| js_err(&format!("serialize failed: {e}")))?;
 
     Ok(format!(
         "{{\"nullifier\":\"{}\",\"proof\":\"{}\"}}",
@@ -291,11 +338,11 @@ pub fn prove_transfer_v2(
     let asset_fr = Fr::from_le_bytes_mod_order(&asset_id);
 
     let inputs: Vec<TransferInputV2> = serde_json::from_str(inputs_json)
-        .map_err(|e| JsValue::from_str(&format!("bad inputs json: {e}")))?;
+        .map_err(|e| js_err(&format!("bad inputs json: {e}")))?;
     let outputs: Vec<TransferOutputV2> = serde_json::from_str(outputs_json)
-        .map_err(|e| JsValue::from_str(&format!("bad outputs json: {e}")))?;
+        .map_err(|e| js_err(&format!("bad outputs json: {e}")))?;
     if inputs.len() != 2 || outputs.len() != 2 {
-        return Err(JsValue::from_str(
+        return Err(js_err(
             "transfer requires exactly 2 inputs and 2 outputs",
         ));
     }
@@ -359,15 +406,15 @@ pub fn prove_transfer_v2(
     );
 
     let pk = ProvingKey::<Bn254>::deserialize_compressed(proving_key)
-        .map_err(|e| JsValue::from_str(&format!("bad proving key: {e}")))?;
+        .map_err(|e| js_err(&format!("bad proving key: {e}")))?;
     let proof =
         Groth16ProofSystem::prove::<TransferCircuitV2, _>(&pk, circuit, &mut rng_from_entropy())
-            .map_err(|e| JsValue::from_str(&format!("prove failed: {e}")))?;
+            .map_err(|e| js_err(&format!("prove failed: {e}")))?;
 
     let mut proof_bytes = Vec::new();
     proof
         .serialize_compressed(&mut proof_bytes)
-        .map_err(|e| JsValue::from_str(&format!("serialize failed: {e}")))?;
+        .map_err(|e| js_err(&format!("serialize failed: {e}")))?;
 
     let nulls: Vec<String> = nullifiers.iter().map(hex::encode).collect();
     let commits: Vec<String> = output_commitments.iter().map(hex::encode).collect();
@@ -493,19 +540,24 @@ pub fn prove_transact(
     outputs_json: &str,
 ) -> Result<String, JsValue> {
     if ext_amount > 0 {
-        return Err(JsValue::from_str(
+        return Err(js_err(
             "positive ext_amount: deposits go through deposit_note, not transact",
+        ));
+    }
+    if ext_amount < 0 && (ext_amount.unsigned_abs() < MIN_WITHDRAWAL_AMOUNT) {
+        return Err(js_err(
+            "withdrawal below the fee floor: the program's 25 bps fee truncates to 0",
         ));
     }
     let root = hex32(root_hex)?;
     let recipient = hex32(recipient_hex)?;
 
     let inputs: Vec<TransactInputNote> = serde_json::from_str(inputs_json)
-        .map_err(|e| JsValue::from_str(&format!("bad inputs json: {e}")))?;
+        .map_err(|e| js_err(&format!("bad inputs json: {e}")))?;
     let outputs: Vec<TransactOutputNote> = serde_json::from_str(outputs_json)
-        .map_err(|e| JsValue::from_str(&format!("bad outputs json: {e}")))?;
+        .map_err(|e| js_err(&format!("bad outputs json: {e}")))?;
     if inputs.len() != 2 || outputs.len() != 2 {
-        return Err(JsValue::from_str("transact is fixed 2-in/2-out"));
+        return Err(js_err("transact is fixed 2-in/2-out"));
     }
 
     // The shielded asset: all-zero for native SOL, or `mint_to_asset(mint)` for
@@ -522,7 +574,7 @@ pub fn prove_transact(
         let privkey = hex32(&inp.privkey_hex)?;
         let blinding = hex32(&inp.blinding_hex)?;
         if inp.path_hex.len() != TX_LEVELS {
-            return Err(JsValue::from_str(&format!(
+            return Err(js_err(&format!(
                 "input path must have {TX_LEVELS} siblings, got {}",
                 inp.path_hex.len()
             )));
@@ -603,15 +655,15 @@ pub fn prove_transact(
     };
 
     let pk = ProvingKey::<Bn254>::deserialize_compressed(proving_key)
-        .map_err(|e| JsValue::from_str(&format!("bad proving key: {e}")))?;
+        .map_err(|e| js_err(&format!("bad proving key: {e}")))?;
     let proof =
         Groth16ProofSystem::prove::<TransactCircuitV3, _>(&pk, circuit, &mut rng_from_entropy())
-            .map_err(|e| JsValue::from_str(&format!("prove failed: {e}")))?;
+            .map_err(|e| js_err(&format!("prove failed: {e}")))?;
 
     let mut proof_bytes = Vec::new();
     proof
         .serialize_compressed(&mut proof_bytes)
-        .map_err(|e| JsValue::from_str(&format!("serialize failed: {e}")))?;
+        .map_err(|e| js_err(&format!("serialize failed: {e}")))?;
 
     // The L2 carries `tag(1) || body`. Nodes split the envelope and reject an
     // unknown suite rather than assuming the one they happen to embed, so an
@@ -647,9 +699,9 @@ pub fn v3_merkle_path(leaves_json: &str, leaf_index: u32) -> Result<String, JsVa
     use privacy::poseidon_circom::v3_merkle_pair;
 
     let leaves_hex: Vec<String> = serde_json::from_str(leaves_json)
-        .map_err(|e| JsValue::from_str(&format!("bad leaves json: {e}")))?;
+        .map_err(|e| js_err(&format!("bad leaves json: {e}")))?;
     if (leaf_index as usize) >= leaves_hex.len() {
-        return Err(JsValue::from_str("leaf_index out of range"));
+        return Err(js_err("leaf_index out of range"));
     }
     let mut level: Vec<Fr> = Vec::with_capacity(leaves_hex.len());
     for l in &leaves_hex {

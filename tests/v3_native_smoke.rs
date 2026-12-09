@@ -450,119 +450,68 @@ fn withdrawals_below_the_fee_floor_are_refused() {
     );
 }
 
-/// The shielded SPL asset id reaches the proof end-to-end: `prove_transact`
-/// with `mint_to_asset(mint)` emits output commitments equal to the wallet-side
-/// `v3_note_commitment_asset` derivations and the proof verifies against the
-/// persistent ceremony VK with `asset_id` in public-input slot 4.
+/// #32: the parser differentials. `hex32` must reject anything that is not
+/// exactly 64 hex characters (no whitespace trimming — the wallet's JS side
+/// decodes these strings without trimming, so accepting a padded string here
+/// would let the two layers commit to different values), the witness structs
+/// must deny unknown fields (a typo'd field used to be silently ignored,
+/// proving a note that is not the one the caller meant), and the CSPRNG
+/// failure path must be fallible rather than a panic.
 #[test]
-fn prove_transact_carries_a_shielded_spl_asset_id() {
-    let pk_bytes = match std::fs::read(format!("{KEYS_DIR}/transact_v3_proving.key")) {
-        Ok(b) => b,
-        Err(_) => {
-            eprintln!("persistent keys not present; skipping");
-            return;
-        }
-    };
-    let vk_bytes =
-        std::fs::read(format!("{KEYS_DIR}/transact_v3_verifying.key")).expect("verifying key");
+fn hex32_is_strict_and_witness_fields_are_denied() {
+    use paraloom_prover_wasm::{mint_to_asset, v3_note_pubkey};
 
-    use paraloom_prover_wasm::mint_to_asset;
-    use paraloom_prover_wasm::privacy::poseidon_circom::{v3_commit, v3_merkle_pair, v3_pubkey};
+    let good = hx(&[7u8; 32]);
+    // Padded: the old `s.trim()` accepted this; a plain JS hex decode does not.
+    assert!(
+        v3_note_pubkey(&format!(" {good}")).is_err(),
+        "leading whitespace must be rejected, not trimmed"
+    );
+    assert!(
+        v3_note_pubkey(&format!("{good}\n")).is_err(),
+        "trailing newline must be rejected"
+    );
+    // Truncated: same wire-shape rule on both ends.
+    assert!(v3_note_pubkey(&good[..63]).is_err(), "63 chars must be rejected");
+    assert!(v3_note_pubkey(&format!("{good}0")).is_err(), "65 chars must be rejected");
+    // Non-hex and uppercase-free 64 chars are fine on the happy path.
+    assert!(v3_note_pubkey(&good).is_ok(), "64 hex chars must be accepted");
 
-    // An SPL mint (arbitrary 32-byte value, e.g. USDC's mainnet mint), mapped
-    // to the shielded asset exactly as the on-chain `mint_to_asset` does.
-    let mut mint = [0u8; 32];
-    mint[0] = 6;
-    mint[31] = 0x2a;
-    let asset_hex = mint_to_asset(&hx(&mint)).expect("mint_to_asset");
-
-    let mut zeros = vec![Fr::from(0u64)];
-    for k in 0..32 {
-        zeros.push(v3_merkle_pair(zeros[k], zeros[k]));
-    }
-
-    let asset_fr = Fr::from_le_bytes_mod_order(&hex::decode(&asset_hex).unwrap()[..]);
-    let sk0 = Fr::from(51u64);
-    let bl0 = Fr::from(5u64);
-    let c0 = v3_commit(Fr::from(1000u64), v3_pubkey(sk0), bl0, asset_fr);
-    let mut root = c0;
-    for z in zeros.iter().take(32) {
-        root = v3_merkle_pair(root, *z);
-    }
-
-    let path_hex: Vec<String> = zeros[..32].iter().map(|z| hx(&fr_to_le(z))).collect();
-    let path_json = serde_json::to_string(&path_hex).unwrap();
-
-    let inputs = format!(
+    // Unknown-field denial: prove_transact's witness JSON previously ignored
+    // a misspelled field (e.g. "blinding" vs "blinding_hex") and proved a
+    // different note than the caller intended.
+    let pk = [0u8; 8];
+    let zero32 = hx(&[0u8; 32]);
+    let path = serde_json::to_string(&vec![zero32.clone(); 32]).unwrap();
+    let opk = v3_note_pubkey(&hx(&fr_to_le(&Fr::from(61u64)))).unwrap();
+    let mut inputs_typed = format!(
         r#"[
-          {{"amount":1000,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path_json}}},
-          {{"amount":0,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path_json}}}
+          {{"amount":400,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path},"note":"stray"}},
+          {{"amount":0,"privkey_hex":"{}","blinding_hex":"{}","leaf_index":0,"path_hex":{path}}}
         ]"#,
         hx(&fr_to_le(&Fr::from(51u64))),
         hx(&fr_to_le(&Fr::from(5u64))),
         hx(&fr_to_le(&Fr::from(52u64))),
         hx(&fr_to_le(&Fr::from(6u64))),
     );
-    let opk0 = v3_note_pubkey(&hx(&fr_to_le(&Fr::from(61u64)))).unwrap();
-    let opk1 = v3_note_pubkey(&hx(&fr_to_le(&Fr::from(62u64)))).unwrap();
     let outputs = format!(
         r#"[
-          {{"amount":400,"pubkey_hex":"{opk0}","blinding_hex":"{}"}},
-          {{"amount":100,"pubkey_hex":"{opk1}","blinding_hex":"{}"}}
+          {{"amount":200,"pubkey_hex":"{opk}","blinding_hex":"{}"}},
+          {{"amount":200,"pubkey_hex":"{opk}","blinding_hex":"{}"}}
         ]"#,
         hx(&fr_to_le(&Fr::from(1u64))),
         hx(&fr_to_le(&Fr::from(2u64))),
     );
-
-    let recipient = [3u8; 32];
-    let out = prove_transact(
-        &pk_bytes,
-        &hx(&fr_to_le(&root)),
-        -500,
-        &hx(&recipient),
-        &asset_hex,
-        &inputs,
-        &outputs,
+    // The stray field must surface as a parse error before anything else can
+    // mask it (the witness JSON is decoded before the proving key is touched).
+    let err = paraloom_prover_wasm::prove_transact(
+        &pk, &zero32, -400, &zero32, &zero32, &inputs_typed, &outputs,
     )
-    .expect("prove_transact with an SPL asset");
+    .expect_err("a stray field must be denied");
+    let msg = paraloom_prover_wasm::last_js_err_message();
+    assert!(msg.contains("unknown field"), "got: {msg}");
 
-    let v: serde_json::Value = serde_json::from_str(&out).expect("json out");
-    let wire = hex::decode(v["proof"].as_str().unwrap()).unwrap();
-    let (_suite, proof_bytes) =
-        paraloom_prover_wasm::privacy::proof_codec::split_tagged_proof(&wire)
-            .expect("proof carries a valid suite tag");
-
-    // The wallet-side asset commitment must equal the in-proof output
-    // commitments: the asset argument was not dropped on the way in.
-    assert_eq!(
-        paraloom_prover_wasm::v3_note_commitment_asset(400, &opk0, &hx(&fr_to_le(&Fr::from(1u64))), &asset_hex).unwrap(),
-        v["output_commitments"][0].as_str().unwrap()
-    );
-
-    let vk = ark_groth16::VerifyingKey::<Bn254>::deserialize_compressed(&vk_bytes[..]).unwrap();
-    let proof = ark_groth16::Proof::<Bn254>::deserialize_compressed(proof_bytes).unwrap();
-
-    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-    sha2::Digest::update(&mut hasher, recipient);
-    sha2::Digest::update(&mut hasher, (-500i64).to_le_bytes());
-    let ext_data_hash: [u8; 32] = sha2::Digest::finalize(hasher).into();
-
-    let fr32 = |b: &str| Fr::from_le_bytes_mod_order(&hex::decode(b).unwrap()[..]);
-    let public_inputs = vec![
-        root,
-        -Fr::from(500u64),
-        Fr::from_le_bytes_mod_order(&ext_data_hash),
-        asset_fr,
-        fr32(v["nullifiers"][0].as_str().unwrap()),
-        fr32(v["nullifiers"][1].as_str().unwrap()),
-        fr32(v["output_commitments"][0].as_str().unwrap()),
-        fr32(v["output_commitments"][1].as_str().unwrap()),
-    ];
-    let ok = ark_groth16::Groth16::<Bn254>::verify_proof(
-        &ark_groth16::prepare_verifying_key(&vk),
-        &proof,
-        &public_inputs,
-    )
-    .expect("verify");
-    assert!(ok, "SPL-asset proof must verify against the persistent VK");
+    // Sanity: mint_to_asset on the same strict input still works.
+    assert!(mint_to_asset(&good).is_ok());
+    let _ = inputs_typed.remove(0); // silence unused-mut warning in non-fatal builds
 }

@@ -78,10 +78,14 @@ fn fr_to_le_bytes_32(fr: Fr) -> [u8; 32] {
 }
 
 fn hex32(s: &str) -> Result<[u8; 32], JsValue> {
-    let b = hex::decode(s.trim()).map_err(|e| js_err(&format!("bad hex: {e}")))?;
-    if b.len() != 32 {
-        return Err(js_err("expected 32-byte hex"));
+    // No trimming: the wallet's JS side decodes these strings with a plain
+    // hex decoder, so accepting "  dead…beef" here while JS reads it as
+    // nibble-shifted bytes would make the two layers disagree on which value
+    // the note commits to. Exactly 64 hex characters, or an error.
+    if s.len() != 64 {
+        return Err(js_err("expected 64-character hex (32 bytes, no padding)"));
     }
+    let b = hex::decode(s).map_err(|e| js_err(&format!("bad hex: {e}")))?;
     let mut o = [0u8; 32];
     o.copy_from_slice(&b);
     Ok(o)
@@ -148,10 +152,11 @@ pub fn note_commitment_v2(
     Ok(hex::encode(fr_to_le_bytes_32(c)))
 }
 
-fn rng_from_entropy() -> StdRng {
+fn rng_from_entropy() -> Result<StdRng, JsValue> {
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).expect("browser entropy");
-    StdRng::from_seed(seed)
+    getrandom::getrandom(&mut seed)
+        .map_err(|e| js_err(&format!("CSPRNG failure: {e}")))?;
+    Ok(StdRng::from_seed(seed))
 }
 
 /// Build a `(sibling, is_left)` Merkle path from parallel hex/bool arrays.
@@ -267,8 +272,12 @@ pub fn prove_withdrawal_v2(
     let pk = ProvingKey::<Bn254>::deserialize_compressed(proving_key)
         .map_err(|e| js_err(&format!("bad proving key: {e}")))?;
     let proof =
-        Groth16ProofSystem::prove::<WithdrawCircuitV2, _>(&pk, circuit, &mut rng_from_entropy())
-            .map_err(|e| js_err(&format!("prove failed: {e}")))?;
+        Groth16ProofSystem::prove::<WithdrawCircuitV2, _>(
+            &pk,
+            circuit,
+            &mut rng_from_entropy()?,
+        )
+        .map_err(|e| js_err(&format!("prove failed: {e}")))?;
 
     let mut proof_bytes = Vec::new();
     proof
@@ -286,6 +295,7 @@ pub fn prove_withdrawal_v2(
 /// root-less Merkle path proving the note's commitment is in the tree, pulled
 /// from the path server.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransferInputV2 {
     amount: u64,
     /// The note's spend key. Authority is knowledge of this, not of a free
@@ -301,6 +311,7 @@ struct TransferInputV2 {
 
 /// An output note being created. A value-0 note is a valid "empty" output.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransferOutputV2 {
     amount: u64,
     /// The recipient's spend *public* key, `Poseidon(privkey)`.
@@ -408,8 +419,12 @@ pub fn prove_transfer_v2(
     let pk = ProvingKey::<Bn254>::deserialize_compressed(proving_key)
         .map_err(|e| js_err(&format!("bad proving key: {e}")))?;
     let proof =
-        Groth16ProofSystem::prove::<TransferCircuitV2, _>(&pk, circuit, &mut rng_from_entropy())
-            .map_err(|e| js_err(&format!("prove failed: {e}")))?;
+        Groth16ProofSystem::prove::<TransferCircuitV2, _>(
+            &pk,
+            circuit,
+            &mut rng_from_entropy()?,
+        )
+        .map_err(|e| js_err(&format!("prove failed: {e}")))?;
 
     let mut proof_bytes = Vec::new();
     proof
@@ -498,6 +513,7 @@ pub fn v3_note_commitment_asset(
 /// needed. A padding input has `amount: 0` (membership is skipped in-circuit
 /// for zero-value notes) with any well-formed path, e.g. all-zero siblings.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransactInputNote {
     amount: u64,
     privkey_hex: String,
@@ -508,6 +524,7 @@ struct TransactInputNote {
 
 /// An output note being created. A value-0 note is a valid "empty" output.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransactOutputNote {
     amount: u64,
     pubkey_hex: String,
@@ -552,6 +569,9 @@ pub fn prove_transact(
     let root = hex32(root_hex)?;
     let recipient = hex32(recipient_hex)?;
 
+    // Decode the witness JSON first: the fee-floor and shape checks below
+    // report which field failed, and an empty proving key should not mask a
+    // malformed witness.
     let inputs: Vec<TransactInputNote> = serde_json::from_str(inputs_json)
         .map_err(|e| js_err(&format!("bad inputs json: {e}")))?;
     let outputs: Vec<TransactOutputNote> = serde_json::from_str(outputs_json)
@@ -657,8 +677,12 @@ pub fn prove_transact(
     let pk = ProvingKey::<Bn254>::deserialize_compressed(proving_key)
         .map_err(|e| js_err(&format!("bad proving key: {e}")))?;
     let proof =
-        Groth16ProofSystem::prove::<TransactCircuitV3, _>(&pk, circuit, &mut rng_from_entropy())
-            .map_err(|e| js_err(&format!("prove failed: {e}")))?;
+        Groth16ProofSystem::prove::<TransactCircuitV3, _>(
+            &pk,
+            circuit,
+            &mut rng_from_entropy()?,
+        )
+        .map_err(|e| js_err(&format!("prove failed: {e}")))?;
 
     let mut proof_bytes = Vec::new();
     proof
